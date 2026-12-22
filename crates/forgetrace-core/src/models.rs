@@ -53,6 +53,118 @@ impl FromStr for ProviderKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RepoSort {
+    #[default]
+    Stars,
+    Forks,
+    Name,
+    Updated,
+    Delta,
+}
+
+impl RepoSort {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Stars => "stars",
+            Self::Forks => "forks",
+            Self::Name => "name",
+            Self::Updated => "updated",
+            Self::Delta => "delta",
+        }
+    }
+}
+
+impl fmt::Display for RepoSort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RepoSort {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "stars" => Ok(Self::Stars),
+            "forks" => Ok(Self::Forks),
+            "name" => Ok(Self::Name),
+            "updated" => Ok(Self::Updated),
+            "delta" => Ok(Self::Delta),
+            other => Err(format!(
+                "unsupported sort {other:?}; expected stars, forks, name, updated or delta"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SortOrder {
+    Asc,
+    #[default]
+    Desc,
+}
+
+impl SortOrder {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Asc => "asc",
+            Self::Desc => "desc",
+        }
+    }
+}
+
+impl fmt::Display for SortOrder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SortOrder {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "asc" => Ok(Self::Asc),
+            "desc" => Ok(Self::Desc),
+            other => Err(format!(
+                "unsupported sort order {other:?}; expected asc or desc"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RepoListFilter {
+    pub q: Option<String>,
+    pub provider: Option<ProviderKind>,
+    pub language: Option<String>,
+    pub min_stars: Option<i64>,
+    pub min_forks: Option<i64>,
+    pub archived: Option<bool>,
+    pub sort: RepoSort,
+    pub order: SortOrder,
+    pub limit: Option<i64>,
+}
+
+impl RepoListFilter {
+    pub fn is_filtered(&self) -> bool {
+        self.q
+            .as_deref()
+            .is_some_and(|query| !query.trim().is_empty())
+            || self.provider.is_some()
+            || self
+                .language
+                .as_deref()
+                .is_some_and(|language| !language.trim().is_empty())
+            || self.min_stars.is_some()
+            || self.min_forks.is_some()
+            || self.archived.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Capabilities {
     pub traffic: bool,
@@ -239,6 +351,8 @@ pub struct RepoSummary {
     pub open_prs: Option<i64>,
     pub stars_30d_delta: Option<i64>,
     pub traffic_available: bool,
+    pub archived: bool,
+    pub fork: bool,
     pub last_sync: Option<String>,
 }
 

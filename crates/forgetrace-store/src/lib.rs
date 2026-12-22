@@ -4,7 +4,8 @@ use forgetrace_core::{
     ProviderKind, ReleaseAssetRow, ReleaseData, ReleaseDetail, RepoDailyRow, RepoDetail, RepoInfo,
     RepoSummary, SyncRun, SyncRunSummary, SyncStore, TrafficPath, TrafficReferrer,
 };
-use rusqlite::{params, Connection, OptionalExtension, Row};
+pub use forgetrace_core::{RepoListFilter, RepoSort, SortOrder};
+use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension, Row};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
@@ -183,36 +184,137 @@ impl SqliteStore {
     }
 
     pub fn list_repos(&self) -> Result<Vec<RepoSummary>> {
+        self.list_repos_filtered(&RepoListFilter::default())
+    }
+
+    pub fn list_repos_filtered(&self, filter: &RepoListFilter) -> Result<Vec<RepoSummary>> {
+        if let Some(limit) = filter.limit {
+            if !(1..=500).contains(&limit) {
+                return Err(anyhow!("limit must be between 1 and 500"));
+            }
+        }
+
+        let mut sql = String::from(
+            r#"
+            WITH listed AS (
+                SELECT r.id,
+                       i.kind,
+                       i.name AS instance_name,
+                       r.full_name,
+                       r.html_url,
+                       r.description,
+                       r.language,
+                       r.license,
+                       d.stars,
+                       d.forks,
+                       d.open_issues,
+                       d.open_prs,
+                       d.traffic_available,
+                       (SELECT MAX(s.finished_at) FROM sync_runs s WHERE s.instance_id = i.id) AS last_sync,
+                       (SELECT d2.stars FROM repo_daily d2
+                         WHERE d2.repo_id = r.id AND d2.stars IS NOT NULL
+                           AND d.day IS NOT NULL
+                           AND d2.day <= date(d.day, '-30 days')
+                         ORDER BY d2.day DESC LIMIT 1) AS baseline,
+                       r.archived,
+                       r.is_fork,
+                       r.updated_at
+                FROM repos r
+                JOIN instances i ON i.id = r.instance_id
+                LEFT JOIN repo_daily d ON d.repo_id = r.id
+                    AND d.day = (SELECT MAX(day) FROM repo_daily WHERE repo_id = r.id)
+            )
+            SELECT id, kind, instance_name, full_name, html_url, description, language, license,
+                   stars, forks, open_issues, open_prs, traffic_available, last_sync,
+                   CASE WHEN stars IS NOT NULL AND baseline IS NOT NULL
+                        THEN stars - baseline ELSE NULL END AS stars_30d_delta,
+                   archived, is_fork, updated_at
+            FROM listed
+            "#,
+        );
+        let mut clauses: Vec<&str> = Vec::new();
+        let mut values: Vec<Value> = Vec::new();
+
+        if let Some(query) = filter
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|query| !query.is_empty())
+        {
+            clauses.push(
+                "(instr(lower(full_name), lower(?)) > 0 OR instr(lower(COALESCE(description, '')), lower(?)) > 0)",
+            );
+            values.push(Value::Text(query.to_string()));
+            values.push(Value::Text(query.to_string()));
+        }
+        if let Some(provider) = filter.provider {
+            clauses.push("kind = ?");
+            values.push(Value::Text(provider.as_str().to_string()));
+        }
+        if let Some(language) = filter
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|language| !language.is_empty())
+        {
+            clauses.push("lower(language) = lower(?)");
+            values.push(Value::Text(language.to_string()));
+        }
+        if let Some(min_stars) = filter.min_stars {
+            clauses.push("stars >= ?");
+            values.push(Value::Integer(min_stars));
+        }
+        if let Some(min_forks) = filter.min_forks {
+            clauses.push("forks >= ?");
+            values.push(Value::Integer(min_forks));
+        }
+        if let Some(archived) = filter.archived {
+            clauses.push("archived = ?");
+            values.push(Value::Integer(archived as i64));
+        }
+        if !clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+        }
+
+        let direction = match filter.order {
+            SortOrder::Asc => "ASC",
+            SortOrder::Desc => "DESC",
+        };
+        let order_by = match filter.sort {
+            RepoSort::Stars => format!(
+                "(stars IS NULL) ASC, stars {direction}, full_name COLLATE NOCASE ASC, id ASC"
+            ),
+            RepoSort::Forks => format!(
+                "(forks IS NULL) ASC, forks {direction}, full_name COLLATE NOCASE ASC, id ASC"
+            ),
+            RepoSort::Name => {
+                format!("full_name COLLATE NOCASE {direction}, id {direction}")
+            }
+            RepoSort::Updated => format!(
+                "(updated_at IS NULL) ASC, updated_at {direction}, full_name COLLATE NOCASE ASC, id ASC"
+            ),
+            RepoSort::Delta => format!(
+                "(stars_30d_delta IS NULL) ASC, stars_30d_delta {direction}, full_name COLLATE NOCASE ASC, id ASC"
+            ),
+        };
+        sql.push_str(" ORDER BY ");
+        sql.push_str(&order_by);
+        if let Some(limit) = filter.limit {
+            sql.push_str(" LIMIT ?");
+            values.push(Value::Integer(limit));
+        }
+
         let conn = self
             .conn
             .lock()
             .map_err(|_| anyhow!("database mutex poisoned"))?;
         let mut stmt = conn
-            .prepare(
-                r#"
-                SELECT r.id, i.kind, i.name, r.full_name, r.html_url, r.description,
-                       r.language, r.license,
-                       d.stars, d.forks, d.open_issues, d.open_prs,
-                       d.traffic_available,
-                       (SELECT MAX(s.finished_at) FROM sync_runs s WHERE s.instance_id = i.id),
-                       (SELECT d2.stars FROM repo_daily d2
-                         WHERE d2.repo_id = r.id AND d2.stars IS NOT NULL
-                           AND d.day IS NOT NULL
-                           AND d2.day <= date(d.day, '-30 days')
-                         ORDER BY d2.day DESC LIMIT 1)
-                FROM repos r
-                JOIN instances i ON i.id = r.instance_id
-                LEFT JOIN repo_daily d ON d.repo_id = r.id
-                    AND d.day = (SELECT MAX(day) FROM repo_daily WHERE repo_id = r.id)
-                ORDER BY COALESCE(d.stars, 0) DESC, r.full_name ASC
-                "#,
-            )
+            .prepare(&sql)
             .context("failed to prepare repo list query")?;
         let rows = stmt
-            .query_map([], |row| {
+            .query_map(params_from_iter(values.iter()), |row| {
                 let kind: String = row.get(1)?;
-                let stars: Option<i64> = row.get(8)?;
-                let baseline: Option<i64> = row.get(14)?;
                 Ok((
                     row.get::<_, i64>(0)?,
                     kind,
@@ -222,13 +324,15 @@ impl SqliteStore {
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, Option<String>>(6)?,
                     row.get::<_, Option<String>>(7)?,
-                    stars,
+                    row.get::<_, Option<i64>>(8)?,
                     row.get::<_, Option<i64>>(9)?,
                     row.get::<_, Option<i64>>(10)?,
                     row.get::<_, Option<i64>>(11)?,
                     row.get::<_, Option<i64>>(12)?.unwrap_or(0) != 0,
                     row.get::<_, Option<String>>(13)?,
-                    baseline,
+                    row.get::<_, Option<i64>>(14)?,
+                    row.get::<_, i64>(15)? != 0,
+                    row.get::<_, i64>(16)? != 0,
                 ))
             })
             .context("failed to query repos")?
@@ -252,12 +356,10 @@ impl SqliteStore {
                     open_prs,
                     traffic_available,
                     last_sync,
-                    baseline,
+                    stars_30d_delta,
+                    archived,
+                    fork,
                 )| {
-                    let stars_30d_delta = match (stars, baseline) {
-                        (Some(current), Some(previous)) => Some(current - previous),
-                        _ => None,
-                    };
                     Ok(RepoSummary {
                         id,
                         provider: parse_kind(&kind)?,
@@ -273,6 +375,8 @@ impl SqliteStore {
                         open_prs,
                         stars_30d_delta,
                         traffic_available,
+                        archived,
+                        fork,
                         last_sync,
                     })
                 },

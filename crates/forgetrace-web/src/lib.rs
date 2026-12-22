@@ -6,8 +6,8 @@ use axum::{
     Json, Router,
 };
 use forgetrace_core::{
-    sync_instance, ForgeProvider, ReleaseDetail, RepoDailyRow, RepoDetail, RepoSummary,
-    SyncOptions, TrafficPath, TrafficReferrer,
+    sync_instance, ForgeProvider, ProviderKind, ReleaseDetail, RepoDailyRow, RepoDetail,
+    RepoListFilter, RepoSort, RepoSummary, SortOrder, SyncOptions, TrafficPath, TrafficReferrer,
 };
 use forgetrace_store::SqliteStore;
 use maud::{html, Html as MaudHtml, DOCTYPE};
@@ -158,8 +158,91 @@ async fn repo_page(Path(id): Path<i64>, State(state): State<AppState>) -> Respon
         .into_response()
 }
 
-async fn api_repos(State(state): State<AppState>) -> Result<Json<Vec<RepoSummary>>, WebError> {
-    Ok(Json(state.store.list_repos()?))
+#[derive(Debug, Default, Deserialize)]
+struct RepoListQuery {
+    q: Option<String>,
+    provider: Option<String>,
+    language: Option<String>,
+    min_stars: Option<String>,
+    min_forks: Option<String>,
+    archived: Option<String>,
+    sort: Option<String>,
+    order: Option<String>,
+    limit: Option<String>,
+}
+
+fn parse_repo_list_query(query: RepoListQuery) -> Result<RepoListFilter, String> {
+    let provider = match clean_query_value(query.provider) {
+        Some(value) => Some(value.parse::<ProviderKind>().map_err(|_| {
+            format!("invalid provider {value:?}; expected github, gitea or forgejo")
+        })?),
+        None => None,
+    };
+    let sort = match clean_query_value(query.sort) {
+        Some(value) => value.parse::<RepoSort>()?,
+        None => RepoSort::Stars,
+    };
+    let order = match clean_query_value(query.order) {
+        Some(value) => value.parse::<SortOrder>()?,
+        None => SortOrder::Desc,
+    };
+    let archived = match clean_query_value(query.archived) {
+        Some(value) => match value.to_ascii_lowercase().as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => {
+                return Err(format!(
+                    "invalid archived {value:?}; expected true or false"
+                ))
+            }
+        },
+        None => None,
+    };
+    let min_stars = parse_optional_i64("min_stars", query.min_stars)?;
+    let min_forks = parse_optional_i64("min_forks", query.min_forks)?;
+    let limit = parse_optional_i64("limit", query.limit)?;
+    if let Some(limit) = limit {
+        if !(1..=500).contains(&limit) {
+            return Err(format!(
+                "invalid limit {limit}; expected an integer between 1 and 500"
+            ));
+        }
+    }
+    Ok(RepoListFilter {
+        q: clean_query_value(query.q),
+        provider,
+        language: clean_query_value(query.language),
+        min_stars,
+        min_forks,
+        archived,
+        sort,
+        order,
+        limit,
+    })
+}
+
+fn clean_query_value(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn parse_optional_i64(name: &str, value: Option<String>) -> Result<Option<i64>, String> {
+    match clean_query_value(value) {
+        Some(raw) => raw
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| format!("invalid {name} {raw:?}; expected an integer")),
+        None => Ok(None),
+    }
+}
+
+async fn api_repos(
+    Query(query): Query<RepoListQuery>,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<RepoSummary>>, WebError> {
+    let filter = parse_repo_list_query(query).map_err(WebError::BadRequest)?;
+    Ok(Json(state.store.list_repos_filtered(&filter)?))
 }
 
 async fn api_repo(
