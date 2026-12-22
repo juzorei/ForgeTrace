@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+data/
+*.db
+*.db-shm
+*.db-wal
+.env
+forgetrace.toml
+.DS_Store

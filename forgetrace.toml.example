@@ -1,0 +1,42 @@
+# Server bind address.
+listen = "0.0.0.0:8080"
+
+# SQLite database file. Parent directories are created automatically.
+database = "data/forgetrace.db"
+
+# Sync interval: "30m", "1h", "6h", "1d", or seconds.
+sync_interval = "1h"
+
+# Optional API token for POST /api/sync. Read from the environment.
+# api_token_env = "FORGETRACE_API_TOKEN"
+
+# Include forks and archived repositories in sync results.
+include_forks = false
+include_archived = false
+
+# Optional include/exclude globs matched against "owner/repo".
+#include_globs = ["acme/*"]
+#exclude_globs = ["acme/legacy-*"]
+
+[[instances]]
+name = "github"
+kind = "github"
+base_url = "https://api.github.com"
+token_env = "FORGETRACE_GITHUB_TOKEN"
+# Optional: if omitted, repositories visible to the token are listed.
+# owners = ["my-user", "my-org"]
+
+[[instances]]
+name = "codeberg"
+kind = "forgejo"
+base_url = "https://codeberg.org/api/v1"
+token_env = "FORGETRACE_CODEBERG_TOKEN"
+owners = ["my-org"]
+
+# Gitea works the same way:
+# [[instances]]
+# name = "gitea"
+# kind = "gitea"
+# base_url = "https://gitea.example/api/v1"
+# token_env = "FORGETRACE_GITEA_TOKEN"
+# owners = ["my-org"]
