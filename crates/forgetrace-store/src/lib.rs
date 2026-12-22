@@ -1288,6 +1288,356 @@ mod tests {
         assert_eq!(runs[0].repos_ok, 2);
     }
 
+    struct FilterRepo<'a> {
+        full_name: &'a str,
+        language: Option<&'a str>,
+        description: Option<&'a str>,
+        stars: i64,
+        forks: i64,
+        archived: bool,
+        fork: bool,
+        updated_at: Option<&'a str>,
+    }
+
+    fn filter_repo(spec: FilterRepo<'_>) -> RepoInfo {
+        let (owner, name) = spec.full_name.split_once('/').unwrap();
+        RepoInfo {
+            external_id: format!("ext-{}", spec.full_name),
+            owner: owner.into(),
+            name: name.into(),
+            full_name: spec.full_name.into(),
+            description: spec.description.map(str::to_string),
+            language: spec.language.map(str::to_string),
+            updated_at: spec.updated_at.map(str::to_string),
+            stars: spec.stars,
+            forks: spec.forks,
+            watchers: 1,
+            open_issues: 0,
+            open_prs: Some(0),
+            archived: spec.archived,
+            fork: spec.fork,
+            ..Default::default()
+        }
+    }
+
+    fn daily_values(day: &str, stars: i64, forks: i64) -> RepoDailyRow {
+        RepoDailyRow {
+            day: day.into(),
+            stars: Some(stars),
+            forks: Some(forks),
+            watchers: Some(1),
+            open_issues: Some(0),
+            open_prs: Some(0),
+            ..Default::default()
+        }
+    }
+
+    fn filter_fixture() -> SqliteStore {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let github = store
+            .ensure_instance(ProviderKind::GitHub, "gh", "https://api.github.com")
+            .unwrap();
+        let gitea = store
+            .ensure_instance(ProviderKind::Gitea, "gitea", "https://gitea.example/api/v1")
+            .unwrap();
+
+        let alpha = store
+            .upsert_repo(
+                github,
+                &filter_repo(FilterRepo {
+                    full_name: "acme/alpha",
+                    language: Some("Rust"),
+                    description: Some("Fast search engine"),
+                    stars: 100,
+                    forks: 10,
+                    archived: false,
+                    fork: true,
+                    updated_at: Some("2026-12-20T00:00:00Z"),
+                }),
+                "2026-12-21T00:00:00Z",
+            )
+            .unwrap();
+        store
+            .upsert_daily(alpha, "2026-11-01", &daily_values("2026-11-01", 80, 8))
+            .unwrap();
+        store
+            .upsert_daily(alpha, "2026-12-21", &daily_values("2026-12-21", 100, 10))
+            .unwrap();
+
+        let beta = store
+            .upsert_repo(
+                github,
+                &filter_repo(FilterRepo {
+                    full_name: "acme/beta",
+                    language: Some("Go"),
+                    description: Some("Database tools"),
+                    stars: 40,
+                    forks: 3,
+                    archived: true,
+                    fork: false,
+                    updated_at: Some("2026-12-10T00:00:00Z"),
+                }),
+                "2026-12-21T00:00:00Z",
+            )
+            .unwrap();
+        store
+            .upsert_daily(beta, "2026-11-01", &daily_values("2026-11-01", 50, 4))
+            .unwrap();
+        store
+            .upsert_daily(beta, "2026-12-21", &daily_values("2026-12-21", 40, 3))
+            .unwrap();
+
+        let gamma = store
+            .upsert_repo(
+                gitea,
+                &filter_repo(FilterRepo {
+                    full_name: "other/gamma",
+                    language: Some("Rusty"),
+                    description: Some("Alpha plugin in Rusty"),
+                    stars: 15,
+                    forks: 1,
+                    archived: false,
+                    fork: false,
+                    updated_at: Some("2026-12-25T00:00:00Z"),
+                }),
+                "2026-12-21T00:00:00Z",
+            )
+            .unwrap();
+        store
+            .upsert_daily(gamma, "2026-12-21", &daily_values("2026-12-21", 15, 1))
+            .unwrap();
+
+        store
+            .upsert_repo(
+                gitea,
+                &filter_repo(FilterRepo {
+                    full_name: "other/delta",
+                    language: None,
+                    description: None,
+                    stars: 0,
+                    forks: 0,
+                    archived: false,
+                    fork: false,
+                    updated_at: None,
+                }),
+                "2026-12-21T00:00:00Z",
+            )
+            .unwrap();
+        store
+    }
+
+    fn repo_names(repos: &[RepoSummary]) -> Vec<&str> {
+        repos.iter().map(|repo| repo.full_name.as_str()).collect()
+    }
+
+    #[test]
+    fn filters_by_query_provider_language_archived_and_thresholds() {
+        let store = filter_fixture();
+
+        let default_repos = store.list_repos().unwrap();
+        let filtered_default = store
+            .list_repos_filtered(&RepoListFilter::default())
+            .unwrap();
+        assert_eq!(repo_names(&default_repos), repo_names(&filtered_default));
+        assert_eq!(
+            repo_names(&default_repos),
+            ["acme/alpha", "acme/beta", "other/gamma", "other/delta"]
+        );
+        assert!(default_repos[0].fork);
+        assert!(!default_repos[0].archived);
+        assert!(default_repos[1].archived);
+        assert!(!default_repos[1].fork);
+
+        let q = |value: &str| RepoListFilter {
+            q: Some(value.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            repo_names(&store.list_repos_filtered(&q("ALPHA")).unwrap()),
+            ["acme/alpha", "other/gamma"]
+        );
+        assert_eq!(
+            repo_names(&store.list_repos_filtered(&q("SEARCH")).unwrap()),
+            ["acme/alpha"]
+        );
+        assert!(store.list_repos_filtered(&q("%")).unwrap().is_empty());
+        assert!(store
+            .list_repos_filtered(&q("' OR 1=1 --"))
+            .unwrap()
+            .is_empty());
+
+        let provider = |provider: ProviderKind| RepoListFilter {
+            provider: Some(provider),
+            ..Default::default()
+        };
+        assert_eq!(
+            repo_names(
+                &store
+                    .list_repos_filtered(&provider(ProviderKind::Gitea))
+                    .unwrap()
+            ),
+            ["other/gamma", "other/delta"]
+        );
+        assert!(store
+            .list_repos_filtered(&provider(ProviderKind::Forgejo))
+            .unwrap()
+            .is_empty());
+
+        let language = |value: &str| RepoListFilter {
+            language: Some(value.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            repo_names(&store.list_repos_filtered(&language("rust")).unwrap()),
+            ["acme/alpha"]
+        );
+        assert_eq!(
+            repo_names(&store.list_repos_filtered(&language("RUSTY")).unwrap()),
+            ["other/gamma"]
+        );
+        assert!(store
+            .list_repos_filtered(&language("rus"))
+            .unwrap()
+            .is_empty());
+
+        let min_stars = store
+            .list_repos_filtered(&RepoListFilter {
+                min_stars: Some(40),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(repo_names(&min_stars), ["acme/alpha", "acme/beta"]);
+
+        let min_forks = store
+            .list_repos_filtered(&RepoListFilter {
+                min_forks: Some(3),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(repo_names(&min_forks), ["acme/alpha", "acme/beta"]);
+
+        let archived = store
+            .list_repos_filtered(&RepoListFilter {
+                archived: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(repo_names(&archived), ["acme/beta"]);
+
+        let active = store
+            .list_repos_filtered(&RepoListFilter {
+                archived: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            repo_names(&active),
+            ["acme/alpha", "other/gamma", "other/delta"]
+        );
+
+        let combined = store
+            .list_repos_filtered(&RepoListFilter {
+                q: Some("acme".into()),
+                provider: Some(ProviderKind::GitHub),
+                language: Some("go".into()),
+                min_stars: Some(30),
+                min_forks: Some(2),
+                archived: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(repo_names(&combined), ["acme/beta"]);
+    }
+
+    #[test]
+    fn sorts_by_name_stars_forks_delta_updated_and_applies_limits() {
+        let store = filter_fixture();
+
+        let sorted = |sort: RepoSort, order: SortOrder| {
+            store
+                .list_repos_filtered(&RepoListFilter {
+                    sort,
+                    order,
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+
+        assert_eq!(
+            repo_names(&sorted(RepoSort::Name, SortOrder::Asc)),
+            ["acme/alpha", "acme/beta", "other/delta", "other/gamma"]
+        );
+        assert_eq!(
+            repo_names(&sorted(RepoSort::Name, SortOrder::Desc)),
+            ["other/gamma", "other/delta", "acme/beta", "acme/alpha"]
+        );
+        assert_eq!(
+            repo_names(&sorted(RepoSort::Stars, SortOrder::Desc)),
+            ["acme/alpha", "acme/beta", "other/gamma", "other/delta"]
+        );
+        assert_eq!(
+            repo_names(&sorted(RepoSort::Stars, SortOrder::Asc)),
+            ["other/gamma", "acme/beta", "acme/alpha", "other/delta"]
+        );
+        assert_eq!(
+            repo_names(&sorted(RepoSort::Forks, SortOrder::Desc)),
+            ["acme/alpha", "acme/beta", "other/gamma", "other/delta"]
+        );
+        assert_eq!(
+            repo_names(&sorted(RepoSort::Updated, SortOrder::Desc)),
+            ["other/gamma", "acme/alpha", "acme/beta", "other/delta"]
+        );
+        assert_eq!(
+            repo_names(&sorted(RepoSort::Updated, SortOrder::Asc)),
+            ["acme/beta", "acme/alpha", "other/gamma", "other/delta"]
+        );
+
+        let delta_desc = sorted(RepoSort::Delta, SortOrder::Desc);
+        assert_eq!(
+            repo_names(&delta_desc),
+            ["acme/alpha", "acme/beta", "other/delta", "other/gamma"]
+        );
+        assert_eq!(delta_desc[0].stars_30d_delta, Some(20));
+        assert_eq!(delta_desc[1].stars_30d_delta, Some(-10));
+        assert_eq!(delta_desc[2].stars_30d_delta, None);
+        assert_eq!(delta_desc[3].stars_30d_delta, None);
+
+        let delta_asc = sorted(RepoSort::Delta, SortOrder::Asc);
+        assert_eq!(
+            repo_names(&delta_asc),
+            ["acme/beta", "acme/alpha", "other/delta", "other/gamma"]
+        );
+
+        let limited = store
+            .list_repos_filtered(&RepoListFilter {
+                sort: RepoSort::Stars,
+                order: SortOrder::Desc,
+                limit: Some(2),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(repo_names(&limited), ["acme/alpha", "acme/beta"]);
+
+        let filtered_limited = store
+            .list_repos_filtered(&RepoListFilter {
+                q: Some("acme".into()),
+                sort: RepoSort::Name,
+                order: SortOrder::Asc,
+                limit: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(repo_names(&filtered_limited), ["acme/alpha"]);
+
+        for invalid in [0, 501] {
+            let result = store.list_repos_filtered(&RepoListFilter {
+                limit: Some(invalid),
+                ..Default::default()
+            });
+            assert!(result.is_err(), "limit {invalid} should be rejected");
+        }
+    }
+
     #[allow(dead_code)]
     fn _traffic_data_type_check(_: TrafficData) {}
 }

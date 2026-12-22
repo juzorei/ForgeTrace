@@ -1051,6 +1051,11 @@ mod tests {
             )
             .unwrap();
 
+        (router_for_store(store), repo_id)
+    }
+
+    fn router_for_store(store: SqliteStore) -> Router {
+        let today = forgetrace_core::today_utc();
         let config = Config::from_toml(
             r#"
             [[instances]]
@@ -1069,7 +1074,101 @@ mod tests {
             api_token: Some("secret".into()),
             sync_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
-        (router(state), repo_id)
+        router(state)
+    }
+
+    fn filter_state() -> Router {
+        let today = forgetrace_core::today_utc();
+        let store = SqliteStore::open_in_memory().unwrap();
+        let github = store
+            .ensure_instance(ProviderKind::GitHub, "github", "https://api.github.com")
+            .unwrap();
+        let gitea = store
+            .ensure_instance(ProviderKind::Gitea, "gitea", "https://gitea.example/api/v1")
+            .unwrap();
+        let entries = [
+            (
+                github,
+                "acme/app",
+                "Fast search service",
+                "Rust",
+                100,
+                7,
+                false,
+                "2026-12-20T00:00:00Z",
+            ),
+            (
+                github,
+                "acme/legacy",
+                "Old database tool",
+                "Go",
+                5,
+                1,
+                true,
+                "2026-12-01T00:00:00Z",
+            ),
+            (
+                gitea,
+                "other/tool",
+                "Deployment tool",
+                "Rust",
+                40,
+                4,
+                false,
+                "2026-12-10T00:00:00Z",
+            ),
+        ];
+        for (instance, full_name, description, language, stars, forks, archived, updated_at) in
+            entries
+        {
+            let (owner, name) = full_name.split_once('/').unwrap();
+            let info = RepoInfo {
+                external_id: full_name.into(),
+                owner: owner.into(),
+                name: name.into(),
+                full_name: full_name.into(),
+                description: Some(description.into()),
+                language: Some(language.into()),
+                stars,
+                forks,
+                archived,
+                updated_at: Some(updated_at.into()),
+                ..Default::default()
+            };
+            let repo_id = store
+                .upsert_repo(instance, &info, &format!("{today}T00:00:00Z"))
+                .unwrap();
+            store
+                .upsert_daily(
+                    repo_id,
+                    &today,
+                    &RepoDailyRow {
+                        day: today.clone(),
+                        stars: Some(stars),
+                        forks: Some(forks),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        router_for_store(store)
+    }
+
+    async fn get_json(app: Router, uri: &str) -> (StatusCode, Value) {
+        let response = get(app, uri).await;
+        let status = response.status();
+        let body = body_text(response).await;
+        let value = serde_json::from_str(&body).unwrap();
+        (status, value)
+    }
+
+    fn names(value: &Value) -> Vec<&str> {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["full_name"].as_str().unwrap())
+            .collect()
     }
 
     async fn get(app: Router, uri: &str) -> Response {
@@ -1184,5 +1283,161 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body: Value = serde_json::from_str(&body_text(response).await).unwrap();
         assert_eq!(body["results"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn api_repos_supports_filters_sort_and_limit() {
+        let app = filter_state();
+
+        let (status, value) = get_json(app.clone(), "/api/repos").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(names(&value), ["acme/app", "other/tool", "acme/legacy"]);
+        assert_eq!(value[0]["archived"], false);
+        assert!(value[0]["fork"].is_boolean());
+
+        let (status, value) = get_json(app.clone(), "/api/repos?q=SEARCH").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(names(&value), ["acme/app"]);
+
+        let (status, value) = get_json(app.clone(), "/api/repos?q=ACME").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(names(&value), ["acme/app", "acme/legacy"]);
+
+        let (status, value) = get_json(app.clone(), "/api/repos?provider=gitea").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(names(&value), ["other/tool"]);
+
+        let (status, value) = get_json(app.clone(), "/api/repos?provider=forgejo").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(names(&value).is_empty());
+
+        let (status, value) = get_json(app.clone(), "/api/repos?language=rust").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(names(&value), ["acme/app", "other/tool"]);
+
+        let (status, value) =
+            get_json(app.clone(), "/api/repos?min_stars=40&sort=stars&order=asc").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(names(&value), ["other/tool", "acme/app"]);
+
+        let (status, value) = get_json(app.clone(), "/api/repos?min_forks=7").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(names(&value), ["acme/app"]);
+
+        let (status, value) = get_json(app.clone(), "/api/repos?archived=true").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(names(&value), ["acme/legacy"]);
+        assert_eq!(value[0]["archived"], true);
+
+        let (status, value) = get_json(
+            app.clone(),
+            "/api/repos?q=TOOL&min_stars=10&sort=name&order=asc",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(names(&value), ["other/tool"]);
+
+        let (status, value) = get_json(app.clone(), "/api/repos?sort=name&order=asc").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(names(&value), ["acme/app", "acme/legacy", "other/tool"]);
+
+        let (status, value) = get_json(app.clone(), "/api/repos?sort=name&order=desc").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(names(&value), ["other/tool", "acme/legacy", "acme/app"]);
+
+        let (status, value) = get_json(app.clone(), "/api/repos?sort=updated&order=asc").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(names(&value), ["acme/legacy", "other/tool", "acme/app"]);
+
+        let (status, value) = get_json(app.clone(), "/api/repos?limit=2").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(names(&value), ["acme/app", "other/tool"]);
+
+        let (status, value) =
+            get_json(app, "/api/repos?min_stars=&sort=&order=&limit=&archived=").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value.as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn api_repos_rejects_invalid_parameters_as_json_400() {
+        let app = filter_state();
+        let cases = [
+            "/api/repos?provider=gitlab",
+            "/api/repos?sort=size",
+            "/api/repos?order=sideways",
+            "/api/repos?archived=maybe",
+            "/api/repos?min_stars=abc",
+            "/api/repos?min_forks=1.5",
+            "/api/repos?limit=0",
+            "/api/repos?limit=501",
+            "/api/repos?limit=abc",
+        ];
+        for uri in cases {
+            let response = get(app.clone(), uri).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+            assert!(
+                response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .contains("application/json"),
+                "{uri}"
+            );
+            let body = body_text(response).await;
+            let value: Value = serde_json::from_str(&body).unwrap();
+            assert!(
+                value["error"].as_str().is_some_and(|text| !text.is_empty()),
+                "{uri}: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dashboard_filters_preserve_form_values_and_show_empty_state() {
+        let app = filter_state();
+        let response = get(
+            app.clone(),
+            "/?q=TOOL&min_stars=10&sort=name&order=asc&archived=false",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_text(response).await;
+        assert!(body.contains("other/tool"));
+        assert!(!body.contains("acme/legacy"));
+        assert!(!body.contains("acme/app"));
+        assert!(body.contains("name=\"q\""));
+        assert!(body.contains("value=\"TOOL\""));
+        assert!(body.contains("name=\"min_stars\""));
+        assert!(body.contains("value=\"10\""));
+        assert!(body.contains(
+            "href=\"/?q=TOOL&amp;min_stars=10&amp;archived=false&amp;sort=stars&amp;order=desc\""
+        ));
+        assert!(body.contains("value=\"name\" selected"));
+
+        let response = get(app.clone(), "/?q=missing-repo").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_text(response).await;
+        assert!(body.contains("No repositories match"));
+        assert!(body.contains("value=\"missing-repo\""));
+        assert!(body.contains("href=\"/\""));
+        for field in [
+            "q",
+            "provider",
+            "language",
+            "min_stars",
+            "min_forks",
+            "archived",
+            "sort",
+            "order",
+            "limit",
+        ] {
+            assert!(
+                body.contains(&format!("name=\"{field}\"")),
+                "missing form field {field}"
+            );
+        }
     }
 }
