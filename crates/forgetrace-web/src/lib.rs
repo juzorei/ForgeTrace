@@ -39,6 +39,13 @@ main { max-width: 1180px; margin: 0 auto; padding: 24px; }
 h1 { font-size: 26px; margin: 0 0 6px; letter-spacing: -0.02em; }
 h2 { font-size: 18px; margin: 26px 0 10px; }
 .muted { color: var(--muted); font-size: 13px; }
+.filters { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin: 16px 0 4px; }
+.filters .field { display: flex; flex-direction: column; gap: 4px; flex: 1 1 130px; min-width: 110px; }
+.filters label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .05em; }
+.filters input, .filters select { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 7px 9px; font: inherit; width: 100%; }
+.filters .actions { display: flex; align-items: center; gap: 8px; padding-bottom: 1px; }
+.filters button { background: var(--accent); color: #ffffff; border: 0; border-radius: 8px; padding: 8px 14px; font: inherit; cursor: pointer; }
+.filters a.reset { color: var(--muted); text-decoration: none; padding: 8px 4px; }
 .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin: 18px 0; }
 .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
 .card .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .06em; }
@@ -47,6 +54,8 @@ h2 { font-size: 18px; margin: 26px 0 10px; }
 table { border-collapse: collapse; width: 100%; }
 th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
 th { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .05em; }
+th a { color: inherit; text-decoration: none; }
+th a:hover { color: var(--accent); }
 table tr:last-child td { border-bottom: 0; }
 a { color: var(--accent); }
 .pos { color: #16a34a; } .neg { color: #dc2626; }
@@ -125,9 +134,13 @@ impl IntoResponse for WebError {
     }
 }
 
-async fn dashboard(State(state): State<AppState>) -> Response {
-    match state.store.list_repos() {
-        Ok(repos) => Html(render_dashboard(&repos).into_string()).into_response(),
+async fn dashboard(Query(query): Query<RepoListQuery>, State(state): State<AppState>) -> Response {
+    let filter = match parse_repo_list_query(query) {
+        Ok(filter) => filter,
+        Err(message) => return html_error(StatusCode::BAD_REQUEST, &message),
+    };
+    match state.store.list_repos_filtered(&filter) {
+        Ok(repos) => Html(render_dashboard(&repos, &filter).into_string()).into_response(),
         Err(err) => html_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     }
 }
@@ -432,7 +445,7 @@ async fn card_svg(Path(id): Path<i64>, State(state): State<AppState>) -> Respons
     }
 }
 
-fn render_dashboard(repos: &[RepoSummary]) -> MaudHtml {
+fn render_dashboard(repos: &[RepoSummary], filter: &RepoListFilter) -> MaudHtml {
     let total_stars: i64 = repos.iter().filter_map(|repo| repo.stars).sum();
     let traffic_count = repos.iter().filter(|repo| repo.traffic_available).count();
     html! {
@@ -453,8 +466,74 @@ fn render_dashboard(repos: &[RepoSummary]) -> MaudHtml {
                     }
                 }
                 main {
-                    h1 { "Repositories" }
+                    h1 {
+                        @if let Some(q) = &filter.q {
+                            "Repositories matching \"" (q) "\""
+                        } @else {
+                            "Repositories"
+                        }
+                    }
                     div class="muted" { "Multi-forge analytics for GitHub, Gitea and Forgejo." }
+                    form class="filters" method="get" action="/" {
+                        div class="field" {
+                            label for="filter-q" { "Search" }
+                            input id="filter-q" type="search" name="q" placeholder="Name or description" value=(filter.q.as_deref().unwrap_or(""));
+                        }
+                        div class="field" {
+                            label for="filter-provider" { "Provider" }
+                            select id="filter-provider" name="provider" {
+                                option value="" selected[filter.provider.is_none()] { "All providers" }
+                                option value="github" selected[filter.provider == Some(ProviderKind::GitHub)] { "GitHub" }
+                                option value="gitea" selected[filter.provider == Some(ProviderKind::Gitea)] { "Gitea" }
+                                option value="forgejo" selected[filter.provider == Some(ProviderKind::Forgejo)] { "Forgejo" }
+                            }
+                        }
+                        div class="field" {
+                            label for="filter-language" { "Language" }
+                            input id="filter-language" type="text" name="language" placeholder="Exact match" value=(filter.language.as_deref().unwrap_or(""));
+                        }
+                        div class="field" {
+                            label for="filter-min-stars" { "Min stars" }
+                            input id="filter-min-stars" type="number" name="min_stars" min="0" step="1" value=(filter.min_stars.map(|value| value.to_string()).unwrap_or_default());
+                        }
+                        div class="field" {
+                            label for="filter-min-forks" { "Min forks" }
+                            input id="filter-min-forks" type="number" name="min_forks" min="0" step="1" value=(filter.min_forks.map(|value| value.to_string()).unwrap_or_default());
+                        }
+                        div class="field" {
+                            label for="filter-archived" { "Status" }
+                            select id="filter-archived" name="archived" {
+                                option value="" selected[filter.archived.is_none()] { "Any" }
+                                option value="true" selected[filter.archived == Some(true)] { "Archived" }
+                                option value="false" selected[filter.archived == Some(false)] { "Active" }
+                            }
+                        }
+                        div class="field" {
+                            label for="filter-sort" { "Sort by" }
+                            select id="filter-sort" name="sort" {
+                                option value="stars" selected[filter.sort == RepoSort::Stars] { "Stars" }
+                                option value="forks" selected[filter.sort == RepoSort::Forks] { "Forks" }
+                                option value="name" selected[filter.sort == RepoSort::Name] { "Name" }
+                                option value="updated" selected[filter.sort == RepoSort::Updated] { "Updated" }
+                                option value="delta" selected[filter.sort == RepoSort::Delta] { "30d stars delta" }
+                            }
+                        }
+                        div class="field" {
+                            label for="filter-order" { "Order" }
+                            select id="filter-order" name="order" {
+                                option value="desc" selected[filter.order == SortOrder::Desc] { "Descending" }
+                                option value="asc" selected[filter.order == SortOrder::Asc] { "Ascending" }
+                            }
+                        }
+                        div class="field" {
+                            label for="filter-limit" { "Limit" }
+                            input id="filter-limit" type="number" name="limit" min="1" max="500" step="1" placeholder="All" value=(filter.limit.map(|value| value.to_string()).unwrap_or_default());
+                        }
+                        div class="actions" {
+                            button type="submit" { "Apply" }
+                            a class="reset" href="/" { "Reset" }
+                        }
+                    }
                     div class="cards" {
                         div class="card" { div class="label" { "Repositories" } div class="value" { (repos.len()) } }
                         div class="card" { div class="label" { "Total stars" } div class="value" { (total_stars) } }
@@ -462,17 +541,22 @@ fn render_dashboard(repos: &[RepoSummary]) -> MaudHtml {
                     }
                     @if repos.is_empty() {
                         div class="panel" {
-                            p { "No repositories yet. Run " code { "forgetrace sync" } " or wait for the scheduled sync." }
+                            @if filter.is_filtered() || filter.limit.is_some() {
+                                p { "No repositories match your search or filters." }
+                                p class="muted" { "Try broader criteria or " a href="/" { "clear all filters" } "." }
+                            } @else {
+                                p { "No repositories yet. Run " code { "forgetrace sync" } " or wait for the scheduled sync." }
+                            }
                         }
                     } @else {
                         div class="panel" {
                             table {
                                 thead {
                                     tr {
-                                        th { "Repository" }
-                                        th { "Stars" }
-                                        th { "30d" }
-                                        th { "Forks" }
+                                        th { a href=(sort_link(filter, RepoSort::Name)) { "Repository" (sort_indicator(filter, RepoSort::Name)) } }
+                                        th { a href=(sort_link(filter, RepoSort::Stars)) { "Stars" (sort_indicator(filter, RepoSort::Stars)) } }
+                                        th { a href=(sort_link(filter, RepoSort::Delta)) { "30d" (sort_indicator(filter, RepoSort::Delta)) } }
+                                        th { a href=(sort_link(filter, RepoSort::Forks)) { "Forks" (sort_indicator(filter, RepoSort::Forks)) } }
                                         th { "Issues" }
                                         th { "PRs" }
                                         th { "Traffic" }
@@ -487,6 +571,9 @@ fn render_dashboard(repos: &[RepoSummary]) -> MaudHtml {
                                                 div class="muted" { (repo.provider.label()) " · " (repo.instance_name) }
                                                 @if let Some(desc) = &repo.description {
                                                     div class="muted" { (desc) }
+                                                }
+                                                @if repo.archived {
+                                                    div class="muted" { "archived" }
                                                 }
                                             }
                                             td { (fmt_opt(repo.stars)) }
@@ -515,6 +602,74 @@ fn render_dashboard(repos: &[RepoSummary]) -> MaudHtml {
             }
         }
     }
+}
+
+fn sort_link(filter: &RepoListFilter, sort: RepoSort) -> String {
+    let order = if filter.sort == sort {
+        match filter.order {
+            SortOrder::Asc => SortOrder::Desc,
+            SortOrder::Desc => SortOrder::Asc,
+        }
+    } else if sort == RepoSort::Name {
+        SortOrder::Asc
+    } else {
+        SortOrder::Desc
+    };
+
+    let mut params: Vec<(&str, String)> = Vec::new();
+    if let Some(q) = &filter.q {
+        params.push(("q", q.clone()));
+    }
+    if let Some(provider) = filter.provider {
+        params.push(("provider", provider.as_str().to_string()));
+    }
+    if let Some(language) = &filter.language {
+        params.push(("language", language.clone()));
+    }
+    if let Some(min_stars) = filter.min_stars {
+        params.push(("min_stars", min_stars.to_string()));
+    }
+    if let Some(min_forks) = filter.min_forks {
+        params.push(("min_forks", min_forks.to_string()));
+    }
+    if let Some(archived) = filter.archived {
+        params.push(("archived", archived.to_string()));
+    }
+    params.push(("sort", sort.as_str().to_string()));
+    params.push(("order", order.as_str().to_string()));
+    if let Some(limit) = filter.limit {
+        params.push(("limit", limit.to_string()));
+    }
+
+    let query = params
+        .into_iter()
+        .map(|(key, value)| format!("{key}={}", percent_encode(&value)))
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("/?{query}")
+}
+
+fn sort_indicator(filter: &RepoListFilter, sort: RepoSort) -> &'static str {
+    if filter.sort != sort {
+        return "";
+    }
+    match filter.order {
+        SortOrder::Asc => " ↑",
+        SortOrder::Desc => " ↓",
+    }
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 fn render_repo_page(
