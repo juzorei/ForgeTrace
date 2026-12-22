@@ -22,6 +22,7 @@ GitHub exposes traffic statistics for only 14 days. ForgeTrace captures daily sn
 - GitHub traffic: views, unique views, clones, unique clones, referrers and popular paths.
 - Releases and release assets with daily cumulative download snapshots.
 - Server-rendered dashboard and repository pages with inline SVG charts.
+- Dashboard search, filters and sorting for repositories.
 - JSON API, SVG badges and repository cards.
 - Scheduled sync, startup sync and manual `POST /api/sync`.
 
@@ -83,7 +84,7 @@ owners = ["my-user", "my-org"]
 | --- | --- | --- |
 | GET | `/` | Dashboard |
 | GET | `/repos/{id}` | Repository page |
-| GET | `/api/repos` | Repository list |
+| GET | `/api/repos` | Filtered, sorted repository list (see parameters below) |
 | GET | `/api/repos/{id}` | Details, daily history, traffic, releases |
 | GET | `/api/repos/{id}/series?metric=stars&days=90` | Time series |
 | GET | `/api/sync` | Recent sync runs |
@@ -95,6 +96,24 @@ owners = ["my-user", "my-org"]
 | GET | `/card/{id}/card.svg` | Repository card |
 
 Metrics: `stars`, `forks`, `open_issues`, `open_prs`, `traffic_views`, `traffic_unique_views`, `traffic_clones`, `traffic_unique_clones`.
+
+### Repository list parameters
+
+`GET /api/repos` accepts optional query parameters. Invalid values return `400 Bad Request` with a JSON error body.
+
+| Parameter | Description |
+| --- | --- |
+| `q` | Case-insensitive substring search in `full_name` and `description`. |
+| `provider` | Filter by provider: `github`, `gitea` or `forgejo`. |
+| `language` | Case-insensitive exact language match. |
+| `min_stars` | Minimum current stars (`>=`). |
+| `min_forks` | Minimum current forks (`>=`). |
+| `archived` | Filter by archived state: `true` or `false`. |
+| `sort` | Sort key: `stars` (default), `forks`, `name`, `updated` (repository `updated_at`) or `delta` (`stars_30d_delta`); `NULL` values sort last. |
+| `order` | Sort direction: `asc` or `desc` (default `desc`). |
+| `limit` | Maximum number of results, from `1` to `500`. |
+
+The dashboard at `/` accepts the same filters and sorting through its search form or query string, for example `/?q=rust&min_stars=10&sort=stars&order=desc`.
 
 ## Architecture
 
@@ -119,7 +138,7 @@ Each sync run stores one row per repository per UTC day. Traffic-only history ro
 
 - No traffic data for Gitea/Forgejo (their API does not expose it).
 - No retroactive star history before the first sync.
-- No full filter UI, RBAC, PostgreSQL, alerts or webhooks yet.
+- No saved filter presets, full-text search index, RBAC, PostgreSQL, alerts or webhooks yet.
 
 ## Development
 
