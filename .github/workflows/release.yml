@@ -1,0 +1,109 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify tag matches workspace version
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME#v}"
+          VERSION="$(awk -F'"' '/^\[workspace\.package\]/{f=1} f && /^version[[:space:]]*=/{print $2; exit}' Cargo.toml)"
+          echo "tag=${GITHUB_REF_NAME} version=${VERSION}"
+          if [ -z "${VERSION}" ]; then
+            echo "Could not read [workspace.package] version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [ "${TAG}" != "${VERSION}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${VERSION}" >&2
+            exit 1
+          fi
+
+  build:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }} -p forgetrace-cli
+      - name: Package archive (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          NAME="forgetrace-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir -p "dist/${NAME}"
+          cp "target/${{ matrix.target }}/release/forgetrace" "dist/${NAME}/forgetrace"
+          chmod +x "dist/${NAME}/forgetrace"
+          cp README.md LICENSE CHANGELOG.md forgetrace.toml.example "dist/${NAME}/"
+          tar -C dist -czf "${NAME}.tar.gz" "${NAME}"
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = "forgetrace-${env:GITHUB_REF_NAME}-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/forgetrace.exe" "dist/$name/forgetrace.exe"
+          Copy-Item README.md, LICENSE, CHANGELOG.md, forgetrace.toml.example "dist/$name/"
+          Compress-Archive -Path "dist/$name" -DestinationPath "$name.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: forgetrace-${{ matrix.target }}
+          path: forgetrace-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          mv dist/forgetrace-* release/
+          (
+            cd release
+            sha256sum forgetrace-*.tar.gz forgetrace-*.zip > "forgetrace-${GITHUB_REF_NAME}-SHA256SUMS.txt"
+            cat "forgetrace-${GITHUB_REF_NAME}-SHA256SUMS.txt"
+          )
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/forgetrace-*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
