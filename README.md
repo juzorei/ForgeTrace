@@ -204,11 +204,15 @@ crates/
   forgetrace-cli/     forgetrace binary
 ```
 
-Each sync run stores one row per repository per UTC day. Traffic-only history rows and counter snapshots are merged by `(repo_id, day)`. The database uses WAL mode, foreign keys and a 5-second busy timeout; schema creation is idempotent and runs automatically when the store is opened.
+Startup, scheduled and manual HTTP syncs share one lock in each `serve` process. A new pass waits for the current one to finish across all instances. Separate `forgetrace sync` processes do not share this lock.
+
+ForgeTrace identifies repositories by `(instance, external_id)`. A rename keeps the same local ID and history. If a repository is recreated under the same name with a different provider ID, both records remain in the list with separate histories. The dashboard and repository page show the local `#id` next to the instance name. Use the numeric `id` from `/api/repos` for details, charts and badges. Opening an older database automatically removes the unique-name constraint while preserving IDs and related records.
+
+Each repository's snapshot uses the UTC day when its counters were fetched, even if a sync crosses midnight. Traffic and counters merge by `(repo_id, day)`. A later traffic-only row stays in the daily series without replacing the latest counter snapshot used for filters, sorting, badges and 30-day deltas. SQLite uses WAL mode, foreign keys and a 5-second busy timeout.
 
 ## Provider notes
 
-- **GitHub**: 5000 requests/hour per token; traffic requires push access and covers a 14-day window. `open_issues_count` includes PRs, so open PRs are counted separately and subtracted. Rate-limited responses (HTTP 429, HTTP 403 with `Retry-After`, or `X-RateLimit-Remaining: 0`) produce explicit errors.
+- **GitHub**: 5000 requests/hour per token; traffic requires push access and covers a 14-day window. `open_issues_count` includes PRs, so sync counts and subtracts open PRs only for repositories that pass the fork, archive and name filters. If the total or PR list is invalid, incomplete or inconsistent, the repository sync fails before writing a snapshot. The previous counts remain unchanged. Rate-limited responses (HTTP 429, HTTP 403 with `Retry-After`, or `X-RateLimit-Remaining: 0`) produce explicit errors.
 - **Gitea / Forgejo**: no traffic API; pagination limit is 50; `license` and `licenses` shapes are normalized. Repository IDs are instance-local, so the storage key is `(instance, external_id)`.
 
 Sync failures are isolated per repository: a failing repository is recorded in the sync summary and the remaining repositories still sync. Failed traffic or release fetches for a repository are logged and degrade gracefully rather than aborting the repository snapshot.

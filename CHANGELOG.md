@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- GitHub sync skips PR requests for repositories excluded by the sync filters.
+- When GitHub issue and PR counts cannot be separated reliably, including when a `rel="next"` link leads to an empty page, only the affected repository fails and its previous snapshot stays intact.
+- Scheduled and manual HTTP syncs now wait for one another within the server process.
+- An automatic SQLite migration preserves repository IDs, traffic and release history when a new repository reuses a name. Renames still follow the provider ID.
+- Snapshot dates now follow each repository's UTC capture time. Later traffic-only rows no longer hide current counters or change filters and 30-day deltas.
+
 ## [1.0.0] - 2026-12-23
 
 ### Added
