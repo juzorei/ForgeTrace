@@ -115,18 +115,10 @@ async fn main() -> Result<()> {
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     ticker.tick().await;
-                    for handle in sync_state.providers.iter() {
-                        let summary = sync_instance(
-                            handle.provider.as_ref(),
-                            sync_state.store.as_ref(),
-                            handle.instance_id,
-                            &handle.name,
-                            sync_state.sync_options.as_ref(),
-                        )
-                        .await;
+                    for summary in sync_state.sync_all().await {
                         if !summary.errors.is_empty() {
                             error!(
-                                instance = %handle.name,
+                                instance = %summary.instance_name,
                                 errors = %summary.errors.join("; "),
                                 "sync completed with errors"
                             );

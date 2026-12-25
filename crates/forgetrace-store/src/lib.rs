@@ -10,16 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
 
-const SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS instances (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind TEXT NOT NULL,
-    name TEXT NOT NULL UNIQUE,
-    base_url TEXT NOT NULL,
-    created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS repos (
+const REPO_DEFINITION: &str = r#"(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     instance_id INTEGER NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
     external_id TEXT NOT NULL,
@@ -39,8 +30,16 @@ CREATE TABLE IF NOT EXISTS repos (
     updated_at TEXT,
     first_seen_at TEXT NOT NULL,
     last_seen_at TEXT NOT NULL,
-    UNIQUE(instance_id, external_id),
-    UNIQUE(instance_id, full_name)
+    UNIQUE(instance_id, external_id)
+)"#;
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS instances (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL UNIQUE,
+    base_url TEXT NOT NULL,
+    created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS repo_daily (
@@ -174,12 +173,52 @@ impl SqliteStore {
     }
 
     pub fn migrate(&self) -> Result<()> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| anyhow!("database mutex poisoned"))?;
-        conn.execute_batch(SCHEMA)
-            .context("failed to apply database migrations")?;
+        conn.execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS repos {REPO_DEFINITION};\n{SCHEMA}"
+        ))
+        .context("failed to apply database migrations")?;
+        let unique_name = conn
+            .prepare(
+                r#"SELECT 1 FROM pragma_index_list('repos') AS idx
+               WHERE idx."unique" = 1 AND (
+                   SELECT group_concat(name, ',' ORDER BY seqno) FROM pragma_index_info(idx.name)
+               ) = 'instance_id,full_name'"#,
+            )?
+            .exists([])?;
+        if unique_name {
+            // SQLite cannot drop an inline UNIQUE constraint. Disable cascades only
+            // for the rebuild, outside the transaction, and restore them on error too.
+            conn.pragma_update(None, "foreign_keys", false)?;
+            let result = Self::rebuild_repos(&mut conn);
+            conn.pragma_update(None, "foreign_keys", true)?;
+            result.context("failed to migrate repository identities")?;
+        }
+        Ok(())
+    }
+
+    fn rebuild_repos(conn: &mut Connection) -> Result<()> {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(&format!(
+            "CREATE TABLE repos_new {REPO_DEFINITION};
+             INSERT INTO repos_new SELECT id, instance_id, external_id, full_name, owner, name,
+                 html_url, description, language, license, topics_json, is_private, is_fork,
+                 archived, created_at, pushed_at, updated_at, first_seen_at, last_seen_at
+             FROM repos;
+             UPDATE sqlite_sequence SET seq = MAX(seq, COALESCE(
+                 (SELECT seq FROM sqlite_sequence WHERE name = 'repos'), 0))
+             WHERE name = 'repos_new';
+             DROP TABLE repos;
+             ALTER TABLE repos_new RENAME TO repos;"
+        ))?;
+        anyhow::ensure!(
+            !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
+            "foreign key violation after rebuilding repos"
+        );
+        tx.commit()?;
         Ok(())
     }
 
@@ -209,7 +248,8 @@ impl SqliteStore {
                        d.forks,
                        d.open_issues,
                        d.open_prs,
-                       d.traffic_available,
+                       (SELECT t.traffic_available FROM repo_daily t WHERE t.repo_id = r.id
+                         ORDER BY t.day DESC LIMIT 1) AS traffic_available,
                        (SELECT MAX(s.finished_at) FROM sync_runs s WHERE s.instance_id = i.id) AS last_sync,
                        (SELECT d2.stars FROM repo_daily d2
                          WHERE d2.repo_id = r.id AND d2.stars IS NOT NULL
@@ -222,7 +262,7 @@ impl SqliteStore {
                 FROM repos r
                 JOIN instances i ON i.id = r.instance_id
                 LEFT JOIN repo_daily d ON d.repo_id = r.id
-                    AND d.day = (SELECT MAX(day) FROM repo_daily WHERE repo_id = r.id)
+                    AND d.day = (SELECT MAX(day) FROM repo_daily WHERE repo_id = r.id AND stars IS NOT NULL)
             )
             SELECT id, kind, instance_name, full_name, html_url, description, language, license,
                    stars, forks, open_issues, open_prs, traffic_available, last_sync,
@@ -452,7 +492,7 @@ impl SqliteStore {
                        traffic_views, traffic_unique_views, traffic_clones,
                        traffic_unique_clones, traffic_available
                 FROM repo_daily
-                WHERE repo_id = ?1
+                WHERE repo_id = ?1 AND stars IS NOT NULL
                 ORDER BY day DESC LIMIT 1
                 "#,
                 params![id],
@@ -482,10 +522,10 @@ impl SqliteStore {
             _ => None,
         };
         let topics: Vec<String> = serde_json::from_str(&topics_json).unwrap_or_default();
-        let traffic_available = latest
-            .as_ref()
-            .map(|row| row.traffic_available)
-            .unwrap_or(false);
+        let traffic_available = conn.query_row(
+            "SELECT traffic_available FROM repo_daily WHERE repo_id = ?1 ORDER BY day DESC LIMIT 1",
+            [id], |row| row.get(0),
+        ).optional()?.unwrap_or(false);
 
         Ok(Some(RepoDetail {
             id,
@@ -1168,6 +1208,182 @@ mod tests {
         assert_eq!(detail.topics, vec!["cli"]);
         assert_eq!(detail.stars_30d_delta, Some(10));
         assert!(detail.traffic_available);
+    }
+
+    #[test]
+    fn traffic_after_snapshot_does_not_move_counters_or_delta_baseline() {
+        let store = filter_fixture();
+        let id = store.list_repos().unwrap()[0].id;
+        store
+            .upsert_daily(id, "2026-11-22", &daily_values("2026-11-22", 90, 9))
+            .unwrap();
+        store
+            .upsert_traffic_day(id, "2026-12-22", Some((50, 17)), None, true)
+            .unwrap();
+        let rows = store
+            .list_repos_filtered(&RepoListFilter {
+                min_stars: Some(100),
+                min_forks: Some(10),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(repo_names(&rows), ["acme/alpha"]);
+        assert_eq!(rows[0].stars_30d_delta, Some(20));
+        assert!(rows[0].traffic_available);
+        let detail = store.get_repo(id).unwrap().unwrap();
+        assert_eq!(detail.latest.unwrap(), daily_values("2026-12-21", 100, 10));
+        assert_eq!(detail.stars_30d_delta, Some(20));
+        assert!(detail.traffic_available);
+        let history = store.get_daily(id, 0).unwrap();
+        let last = history.last().unwrap();
+        assert_eq!(last.stars, None);
+        assert_eq!(last.traffic_views, Some(50));
+    }
+
+    fn legacy_store() -> SqliteStore {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.conn.lock().unwrap().execute_batch(
+            "DROP TABLE repos;
+             CREATE TABLE repos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                instance_id INTEGER NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
+                external_id TEXT NOT NULL, full_name TEXT NOT NULL, owner TEXT NOT NULL, name TEXT NOT NULL,
+                html_url TEXT, description TEXT, language TEXT, license TEXT, topics_json TEXT NOT NULL DEFAULT '[]',
+                is_private INTEGER NOT NULL DEFAULT 0, is_fork INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT, pushed_at TEXT, updated_at TEXT, first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL,
+                UNIQUE(instance_id, external_id), UNIQUE(instance_id, full_name)
+             );"
+        ).unwrap();
+        store
+    }
+
+    #[test]
+    fn recreated_repository_keeps_separate_history_and_legacy_foreign_keys() {
+        for store in [legacy_store(), SqliteStore::open_in_memory().unwrap()] {
+            let instance = store
+                .ensure_instance(ProviderKind::GitHub, "gh", "https://example.test")
+                .unwrap();
+            let day = "2026-12-21";
+            let old = store.upsert_repo(instance, &repo("app"), day).unwrap();
+            store
+                .upsert_daily(old, day, &daily(day, 99, Some((22, 11))))
+                .unwrap();
+            store
+                .replace_referrers(
+                    old,
+                    day,
+                    &[TrafficReferrer {
+                        referrer: "example.test".into(),
+                        count: 5,
+                        uniques: None,
+                    }],
+                )
+                .unwrap();
+            store
+                .replace_paths(
+                    old,
+                    day,
+                    &[TrafficPath {
+                        path: "/app".into(),
+                        count: 4,
+                        ..Default::default()
+                    }],
+                )
+                .unwrap();
+            store
+                .upsert_release(
+                    old,
+                    &ReleaseData {
+                        external_id: "r1".into(),
+                        tag: "v1".into(),
+                        assets: vec![ReleaseAsset {
+                            external_id: "a1".into(),
+                            download_count: 42,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    day,
+                )
+                .unwrap();
+            let deleted = store.upsert_repo(instance, &repo("deleted"), day).unwrap();
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute("DELETE FROM repos WHERE id=?1", [deleted])
+                .unwrap();
+            store.migrate().unwrap();
+            let mut replacement = repo("app");
+            replacement.external_id = "new-app".into();
+            let new = store.upsert_repo(instance, &replacement, day).unwrap();
+            assert!(new > deleted);
+            store.upsert_daily(new, day, &daily(day, 1, None)).unwrap();
+            store.migrate().unwrap();
+            assert_eq!(store.upsert_repo(instance, &replacement, day).unwrap(), new);
+            let ids: Vec<_> = store
+                .list_repos()
+                .unwrap()
+                .iter()
+                .map(|row| row.id)
+                .collect();
+            assert_eq!(ids, [old, new]);
+            assert_eq!(
+                store.get_daily(old, 0).unwrap(),
+                [daily(day, 99, Some((22, 11)))]
+            );
+            assert_eq!(store.get_daily(new, 0).unwrap(), [daily(day, 1, None)]);
+            assert_eq!(store.get_referrers(old).unwrap()[0].count, 5);
+            assert_eq!(store.get_paths(old).unwrap()[0].count, 4);
+            assert!(store.get_releases(new).unwrap().is_empty());
+            let asset = store.get_releases(old).unwrap()[0].assets[0].id;
+            let mut renamed = repo("renamed");
+            renamed.external_id = repo("app").external_id;
+            assert_eq!(store.upsert_repo(instance, &renamed, day).unwrap(), old);
+            assert_eq!(store.get_repo(new).unwrap().unwrap().full_name, "acme/app");
+            let conn = store.conn.lock().unwrap();
+            assert_eq!(
+                conn.query_row(
+                    "SELECT downloads FROM release_asset_daily WHERE asset_id=?1",
+                    [asset],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                42
+            );
+            assert!(!conn
+                .prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .exists([])
+                .unwrap());
+            conn.execute("DELETE FROM repos WHERE id=?1", [old])
+                .unwrap();
+            assert!(!conn
+                .prepare("SELECT 1 FROM release_asset_daily")
+                .unwrap()
+                .exists([])
+                .unwrap());
+        }
+    }
+
+    #[test]
+    fn failed_legacy_migration_rolls_back_and_restores_fk_enforcement() {
+        let store = legacy_store();
+        store.conn.lock().unwrap().execute_batch(
+            "PRAGMA foreign_keys=OFF; INSERT INTO repo_daily(repo_id, day) VALUES(77, '2026-12-21'); PRAGMA foreign_keys=ON;"
+        ).unwrap();
+        assert!(store.migrate().is_err());
+        assert_eq!(store.get_daily(77, 0).unwrap().len(), 1);
+        assert!(store
+            .upsert_repo(99, &repo("invalid"), "2026-12-21")
+            .is_err());
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM repo_daily", [])
+            .unwrap();
+        store.migrate().unwrap();
     }
 
     #[test]

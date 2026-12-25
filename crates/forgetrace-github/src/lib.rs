@@ -2,11 +2,16 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use forgetrace_core::{
     day_from_rfc3339, Capabilities, ForgeProvider, ProviderKind, ReleaseAsset, ReleaseData,
-    RepoInfo, RepoRef, TrafficData, TrafficPath, TrafficPoint, TrafficReferrer,
+    RepoInfo, RepoRef, SyncOptions, TrafficData, TrafficPath, TrafficPoint, TrafficReferrer,
 };
 use serde_json::Value;
 
 const PER_PAGE: usize = 100;
+
+struct RepoMetadata {
+    info: RepoInfo,
+    combined: Option<i64>,
+}
 
 #[derive(Debug, Clone)]
 pub struct GitHubProvider {
@@ -48,6 +53,14 @@ impl GitHubProvider {
     }
 
     async fn get_json(&self, url: &str) -> Result<Value> {
+        self.get_response(url)
+            .await?
+            .json::<Value>()
+            .await
+            .with_context(|| format!("invalid JSON from {url}"))
+    }
+
+    async fn get_response(&self, url: &str) -> Result<reqwest::Response> {
         let response = self
             .request(url)
             .send()
@@ -59,10 +72,11 @@ impl GitHubProvider {
             let snippet: String = body.chars().take(500).collect();
             anyhow::bail!("GitHub API error {status} for {url}: {snippet}");
         }
-        response
-            .json::<Value>()
-            .await
-            .with_context(|| format!("invalid JSON from {url}"))
+        anyhow::ensure!(
+            status == reqwest::StatusCode::OK,
+            "unexpected GitHub status {status} for {url}"
+        );
+        Ok(response)
     }
 
     async fn get_json_optional(&self, url: &str) -> Result<Option<Value>> {
@@ -163,28 +177,84 @@ impl GitHubProvider {
         Ok(format!("/users/{owner}/repos"))
     }
 
-    async fn count_open_prs(&self, repo: &RepoRef) -> Option<i64> {
-        let mut total = 0i64;
+    async fn fetch_metadata(&self, repo: &RepoRef) -> Result<RepoMetadata> {
+        let url = self.api(&format!("/repos/{}/{}", repo.owner, repo.name));
+        let value = self.get_json(&url).await?;
+        let info = parse_repo_metadata(&value)
+            .with_context(|| format!("failed to parse repo {}", repo.full_name))?;
+        Ok(RepoMetadata {
+            info,
+            combined: value.get("open_issues_count").and_then(Value::as_i64),
+        })
+    }
+
+    async fn with_open_counts(&self, repo: &RepoRef, metadata: RepoMetadata) -> Result<RepoInfo> {
+        // GitHub's total includes PRs. Never store it as issues if the split is unknown.
+        let combined = metadata
+            .combined
+            .filter(|n| *n >= 0)
+            .context("missing or invalid open_issues_count")?;
+        let prs = if combined == 0 {
+            0
+        } else {
+            self.count_open_prs(repo, combined)
+                .await
+                .context("failed to count open PRs")?
+        };
+        Ok(RepoInfo {
+            open_issues: combined - prs,
+            open_prs: Some(prs),
+            ..metadata.info
+        })
+    }
+
+    async fn count_open_prs(&self, repo: &RepoRef, combined: i64) -> Result<i64> {
+        let mut ids = std::collections::HashSet::new();
+        let mut advertised_by_previous_page = false;
         for page in 1..=1000usize {
             let url = self.api(&format!(
                 "/repos/{}/{}/pulls?state=open&per_page={PER_PAGE}&page={page}",
                 repo.owner, repo.name
             ));
-            match self.get_json(&url).await {
-                Ok(value) => {
-                    let items = value.as_array()?;
-                    total += items.len() as i64;
-                    if items.len() < PER_PAGE {
-                        return Some(total);
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(repo = %repo.full_name, "failed to count open PRs: {err:#}");
-                    return None;
+            let response = self.get_response(&url).await?;
+            // A short page is not terminal if GitHub advertises another one.
+            // Build subsequent URLs ourselves, never send credentials to a Link URL.
+            let mut has_next = false;
+            for link in response.headers().get_all(reqwest::header::LINK) {
+                let link = link.to_str().context("invalid PR pagination header")?;
+                has_next |= link.contains("rel=\"next\"") || link.contains("rel=next");
+            }
+            let items = response
+                .json::<Vec<Value>>()
+                .await
+                .context("expected an array of open PRs")?;
+            anyhow::ensure!(items.len() <= PER_PAGE, "oversized open PR page");
+            // A probe after a full page without a next link may be empty.
+            if items.is_empty() {
+                anyhow::ensure!(
+                    !advertised_by_previous_page && !has_next,
+                    "empty PR page conflicts with a next link"
+                );
+            }
+            for item in &items {
+                let id = item
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .filter(|id| *id > 0)
+                    .context("invalid open PR id")?;
+                anyhow::ensure!(ids.insert(id), "duplicate open PR id {id}");
+                if let Some(state) = item.get("state") {
+                    anyhow::ensure!(state == "open", "unexpected PR state");
                 }
             }
+            let total = ids.len() as i64;
+            anyhow::ensure!(total <= combined, "open PR count exceeds open_issues_count");
+            if items.len() < PER_PAGE && !has_next {
+                return Ok(total);
+            }
+            advertised_by_previous_page = has_next;
         }
-        Some(total)
+        anyhow::bail!("open PR pagination limit reached before the last page")
     }
 }
 
@@ -223,21 +293,20 @@ impl ForgeProvider for GitHubProvider {
     }
 
     async fn fetch_repo(&self, repo: &RepoRef) -> Result<RepoInfo> {
-        let url = self.api(&format!("/repos/{}/{}", repo.owner, repo.name));
-        let value = self.get_json(&url).await?;
-        let open_issues_count = value_i64(value.get("open_issues_count")).unwrap_or(0);
-        let open_prs = if open_issues_count == 0 {
-            Some(0)
-        } else {
-            self.count_open_prs(repo).await
-        };
-        let mut info = parse_repo_info(&value, open_prs)
-            .with_context(|| format!("failed to parse repo {}", repo.full_name))?;
-        // GitHub's open_issues_count includes open pull requests; keep issues and PRs separate.
-        if let Some(prs) = info.open_prs {
-            info.open_issues = (info.open_issues - prs).max(0);
+        let metadata = self.fetch_metadata(repo).await?;
+        self.with_open_counts(repo, metadata).await
+    }
+
+    async fn fetch_repo_for_sync(
+        &self,
+        repo: &RepoRef,
+        opts: &SyncOptions,
+    ) -> Result<Option<RepoInfo>> {
+        let metadata = self.fetch_metadata(repo).await?;
+        if !opts.should_include(&metadata.info) {
+            return Ok(None);
         }
-        Ok(info)
+        self.with_open_counts(repo, metadata).await.map(Some)
     }
 
     async fn fetch_traffic(&self, repo: &RepoRef) -> Result<Option<TrafficData>> {
@@ -371,7 +440,7 @@ fn parse_repo_ref(value: &Value) -> Option<RepoRef> {
     })
 }
 
-fn parse_repo_info(value: &Value, open_prs: Option<i64>) -> Result<RepoInfo> {
+fn parse_repo_metadata(value: &Value) -> Result<RepoInfo> {
     let full_name = value
         .get("full_name")
         .and_then(Value::as_str)
@@ -437,8 +506,7 @@ fn parse_repo_info(value: &Value, open_prs: Option<i64>) -> Result<RepoInfo> {
         stars: value_i64(value.get("stargazers_count")).unwrap_or(0),
         forks: value_i64(value.get("forks_count")).unwrap_or(0),
         watchers,
-        open_issues: value_i64(value.get("open_issues_count")).unwrap_or(0),
-        open_prs,
+        ..RepoInfo::default()
     })
 }
 
@@ -621,7 +689,174 @@ mod tests {
         assert_eq!(info.stars, 10);
         assert_eq!(info.watchers, 3);
         assert_eq!(info.open_prs, Some(2));
+        assert_eq!(info.open_issues, 2);
         assert_eq!(info.license.as_deref(), Some("MIT"));
+    }
+
+    #[tokio::test]
+    async fn sync_filters_archived_repos_before_counting_prs() {
+        use forgetrace_core::{build_globset, sync_instance, SyncStore};
+        use forgetrace_store::SqliteStore;
+
+        let server = MockServer::start().await;
+        let mut archived = repo_json(7, "legacy");
+        archived["archived"] = json!(true);
+        Mock::given(path("/user/repos"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!([{"full_name": "acme/legacy"}])),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/repos/acme/legacy"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(archived))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(path("/repos/acme/legacy/pulls"))
+            .respond_with(ResponseTemplate::new(429))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let store = SqliteStore::open_in_memory().unwrap();
+        let id = store
+            .ensure_instance(ProviderKind::GitHub, "github", &server.uri())
+            .unwrap();
+        let github = provider(&server);
+        let mut opts = SyncOptions {
+            day: None,
+            include_forks: false,
+            include_archived: false,
+            include: build_globset(&[]).unwrap(),
+            exclude: build_globset(&[]).unwrap(),
+        };
+        let skipped = sync_instance(&github, &store, id, "github", &opts).await;
+        assert_eq!(skipped.status(), "ok", "{skipped:?}");
+        assert_eq!(skipped.repos_ok, 1);
+        assert!(store.list_repos().unwrap().is_empty());
+
+        opts.include_archived = true;
+        let included = sync_instance(&github, &store, id, "github", &opts).await;
+        assert_eq!(included.repos_failed, 1);
+        assert!(included.errors[0].contains("429"));
+        assert!(store.list_repos().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejects_failed_or_unreliable_pr_counts_instead_of_reporting_combined_issues() {
+        for response in [
+            ResponseTemplate::new(429),
+            ResponseTemplate::new(206).set_body_json(json!([{"id": 1}])),
+            ResponseTemplate::new(200).set_body_json(json!({"message": "not a list"})),
+            ResponseTemplate::new(200).set_body_json(json!([null])),
+            ResponseTemplate::new(200).set_body_json(json!([{"id": 1}, {"id": 1}])),
+            ResponseTemplate::new(200).set_body_json(json!([{"id": 1, "state": "closed"}])),
+            ResponseTemplate::new(200).set_body_json(json!([
+                {"id": 1}, {"id": 2}, {"id": 3}, {"id": 4}, {"id": 5}
+            ])),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(path("/repos/acme/app"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(repo_json(7, "app")))
+                .mount(&server)
+                .await;
+            Mock::given(path("/repos/acme/app/pulls"))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+            let result = provider(&server)
+                .fetch_repo(&RepoRef::new("acme", "app"))
+                .await;
+            assert!(result.is_err(), "unreliable count returned {result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn short_page_with_next_link_is_not_a_complete_pr_count() {
+        let server = MockServer::start().await;
+        Mock::given(path("/repos/acme/app"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(repo_json(7, "app")))
+            .mount(&server)
+            .await;
+        Mock::given(path("/repos/acme/app/pulls"))
+            .and(query_param("page", "1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Link", "</repos/acme/app/pulls?page=2>; rel=\"next\"")
+                    .set_body_json(json!([{"id": 1}])),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/repos/acme/app/pulls"))
+            .and(query_param("page", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"id": 2}])))
+            .mount(&server)
+            .await;
+        let info = provider(&server)
+            .fetch_repo(&RepoRef::new("acme", "app"))
+            .await
+            .unwrap();
+        assert_eq!((info.open_issues, info.open_prs), (2, Some(2)));
+    }
+
+    async fn count_with_empty_second_page(first_len: usize, has_next: bool) -> Result<i64> {
+        let server = MockServer::start().await;
+        let page: Vec<_> = (1..=first_len).map(|id| json!({"id": id})).collect();
+        let mut response = ResponseTemplate::new(200).set_body_json(page);
+        if has_next {
+            response =
+                response.insert_header("Link", "</repos/acme/app/pulls?page=2>; rel=\"next\"");
+        }
+        Mock::given(path("/repos/acme/app/pulls"))
+            .and(query_param("page", "1"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        Mock::given(path("/repos/acme/app/pulls"))
+            .and(query_param("page", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        provider(&server)
+            .count_open_prs(&RepoRef::new("acme", "app"), first_len as i64 + 1)
+            .await
+    }
+
+    #[tokio::test]
+    async fn rejects_empty_pr_page_advertised_by_next_link() {
+        for len in [1, PER_PAGE] {
+            assert!(count_with_empty_second_page(len, true).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn accepts_empty_pr_probe_after_full_page_without_next_link() {
+        let count = count_with_empty_second_page(PER_PAGE, false).await.unwrap();
+        assert_eq!(count, PER_PAGE as i64);
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_issue_totals_and_incomplete_pagination() {
+        for total in [json!(null), json!(-1), json!(2.5), json!(101)] {
+            let server = MockServer::start().await;
+            let mut repo = repo_json(7, "app");
+            repo["open_issues_count"] = total;
+            Mock::given(path("/repos/acme/app"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(repo))
+                .mount(&server)
+                .await;
+            let page: Vec<_> = (1..=100).map(|id| json!({"id": id})).collect();
+            Mock::given(path("/repos/acme/app/pulls"))
+                .and(query_param("page", "1"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(page))
+                .mount(&server)
+                .await;
+            assert!(provider(&server)
+                .fetch_repo(&RepoRef::new("acme", "app"))
+                .await
+                .is_err());
+        }
     }
 
     #[tokio::test]

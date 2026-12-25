@@ -81,6 +81,25 @@ pub struct AppState {
     pub sync_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
+impl AppState {
+    pub async fn sync_all(&self) -> Vec<forgetrace_core::SyncSummary> {
+        let _guard = self.sync_lock.lock().await;
+        let mut results = Vec::with_capacity(self.providers.len());
+        for handle in self.providers.iter() {
+            let summary = sync_instance(
+                handle.provider.as_ref(),
+                self.store.as_ref(),
+                handle.instance_id,
+                &handle.name,
+                &self.sync_options,
+            )
+            .await;
+            results.push(summary);
+        }
+        results
+    }
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(dashboard))
@@ -339,19 +358,7 @@ async fn api_sync_post(
             return Err(WebError::Unauthorized);
         }
     }
-    let _guard = state.sync_lock.lock().await;
-    let mut results = Vec::new();
-    for handle in state.providers.iter() {
-        let summary = sync_instance(
-            handle.provider.as_ref(),
-            state.store.as_ref(),
-            handle.instance_id,
-            &handle.name,
-            &state.sync_options,
-        )
-        .await;
-        results.push(summary);
-    }
+    let results = state.sync_all().await;
     Ok(Json(json!({ "results": results })))
 }
 
@@ -568,7 +575,7 @@ fn render_dashboard(repos: &[RepoSummary], filter: &RepoListFilter) -> MaudHtml 
                                         tr {
                                             td {
                                                 a href=(format!("/repos/{}", repo.id)) { (repo.full_name) }
-                                                div class="muted" { (repo.provider.label()) " · " (repo.instance_name) }
+                                                div class="muted" { (repo.provider.label()) " · " (repo.instance_name) " · #" (repo.id) }
                                                 @if let Some(desc) = &repo.description {
                                                     div class="muted" { (desc) }
                                                 }
@@ -721,7 +728,7 @@ fn render_repo_page(
                 main {
                     h1 { (detail.full_name) }
                     div class="muted" {
-                        (detail.provider.label()) " · " (detail.instance_name)
+                        (detail.provider.label()) " · " (detail.instance_name) " · #" (detail.id)
                         @if detail.private { " · private" }
                         @if detail.fork { " · fork" }
                         @if detail.archived { " · archived" }
@@ -1055,6 +1062,10 @@ mod tests {
     }
 
     fn router_for_store(store: SqliteStore) -> Router {
+        router(state_for_store(store))
+    }
+
+    fn state_for_store(store: SqliteStore) -> AppState {
         let today = forgetrace_core::today_utc();
         let config = Config::from_toml(
             r#"
@@ -1067,14 +1078,32 @@ mod tests {
         )
         .unwrap();
         let options = SyncOptions::from_config(&config, Some(today)).unwrap();
-        let state = AppState {
+        AppState {
             store: Arc::new(store),
             providers: Arc::new(Vec::new()),
             sync_options: Arc::new(options),
             api_token: Some("secret".into()),
             sync_lock: Arc::new(tokio::sync::Mutex::new(())),
-        };
-        router(state)
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_and_manual_passes_wait_for_the_same_lock() {
+        let state = state_for_store(SqliteStore::open_in_memory().unwrap());
+        let guard = state.sync_lock.lock().await;
+        let scheduled = state.sync_all();
+        let manual = post(router(state.clone()), "/api/sync", Some("secret"));
+        tokio::pin!(scheduled, manual);
+        tokio::select! {
+            biased;
+            _ = &mut scheduled => panic!("scheduled pass bypassed the lock"),
+            _ = &mut manual => panic!("manual pass bypassed the lock"),
+            _ = std::future::ready(()) => {},
+        }
+        drop(guard);
+        let (results, response) = tokio::join!(scheduled, manual);
+        assert!(results.is_empty());
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     fn filter_state() -> Router {
@@ -1191,6 +1220,37 @@ mod tests {
             .await
             .unwrap();
         String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn reused_repository_names_show_the_local_ids_on_both_pages() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let instance = store
+            .ensure_instance(ProviderKind::GitHub, "gh", "https://example.test")
+            .unwrap();
+        let mut ids = Vec::new();
+        for external_id in ["first", "second"] {
+            let info = RepoInfo {
+                external_id: external_id.into(),
+                owner: "acme".into(),
+                name: "app".into(),
+                full_name: "acme/app".into(),
+                ..Default::default()
+            };
+            ids.push(
+                store
+                    .upsert_repo(instance, &info, "2026-12-21T12:00:00Z")
+                    .unwrap(),
+            );
+        }
+        let app = router_for_store(store);
+        let list = body_text(get(app.clone(), "/?q=app").await).await;
+        for id in ids {
+            let label = format!("gh · #{id}");
+            assert!(list.contains(&label));
+            let detail = body_text(get(app.clone(), &format!("/repos/{id}")).await).await;
+            assert!(detail.contains(&label));
+        }
     }
 
     #[tokio::test]

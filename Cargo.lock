@@ -444,6 +444,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "forgetrace-core",
+ "forgetrace-store",
  "reqwest",
  "serde",
  "serde_json",

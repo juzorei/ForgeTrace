@@ -54,10 +54,15 @@ impl SyncOptions {
         })
     }
 
-    /// Resolve the snapshot day for a sync run. `None` means "today in UTC",
-    /// evaluated at run time so long-running servers roll over at midnight.
+    /// Resolve the snapshot day at the time of capture unless explicitly pinned.
     pub fn day(&self) -> String {
-        self.day.clone().unwrap_or_else(today_utc)
+        self.day_at(Utc::now())
+    }
+
+    fn day_at(&self, captured: chrono::DateTime<Utc>) -> String {
+        self.day
+            .clone()
+            .unwrap_or_else(|| captured.date_naive().to_string())
     }
 
     pub fn should_include(&self, info: &RepoInfo) -> bool {
@@ -91,6 +96,17 @@ pub async fn sync_instance(
     instance_id: i64,
     instance_name: &str,
     opts: &SyncOptions,
+) -> SyncSummary {
+    sync_instance_with_clock(provider, store, instance_id, instance_name, opts, Utc::now).await
+}
+
+async fn sync_instance_with_clock(
+    provider: &dyn ForgeProvider,
+    store: &dyn SyncStore,
+    instance_id: i64,
+    instance_name: &str,
+    opts: &SyncOptions,
+    mut clock: impl FnMut() -> chrono::DateTime<Utc>,
 ) -> SyncSummary {
     let mut summary = SyncSummary {
         instance_id,
@@ -132,10 +148,9 @@ pub async fn sync_instance(
         }
     };
 
-    let day = opts.day();
     for repo in repos {
         summary.repos_total += 1;
-        match sync_repo(provider, store, instance_id, &repo, opts, &day).await {
+        match sync_repo(provider, store, instance_id, &repo, opts, &mut clock).await {
             Ok(()) => summary.repos_ok += 1,
             Err(err) => {
                 summary.repos_failed += 1;
@@ -172,16 +187,19 @@ async fn sync_repo(
     instance_id: i64,
     repo: &RepoRef,
     opts: &SyncOptions,
-    day: &str,
+    clock: &mut impl FnMut() -> chrono::DateTime<Utc>,
 ) -> Result<()> {
-    let info = provider
-        .fetch_repo(repo)
+    let Some(info) = provider
+        .fetch_repo_for_sync(repo, opts)
         .await
-        .with_context(|| format!("fetch repo {}", repo.full_name))?;
-    if !opts.should_include(&info) {
+        .with_context(|| format!("fetch repo {}", repo.full_name))?
+    else {
         return Ok(());
-    }
-    let seen_at = now_iso();
+    };
+    let captured = clock();
+    let seen_at = captured.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let snapshot_day = opts.day_at(captured);
+    let day = snapshot_day.as_str();
     let repo_id = store
         .upsert_repo(instance_id, &info, &seen_at)
         .with_context(|| "upsert repo")?;
@@ -508,6 +526,49 @@ mod tests {
         assert_eq!(inner.paths.len(), 1);
         assert_eq!(inner.runs.len(), 1);
         assert_eq!(inner.runs[0].status, "ok");
+    }
+
+    #[tokio::test]
+    async fn sync_dates_each_repository_at_capture_unless_day_is_pinned() {
+        let provider = FakeProvider {
+            repos: vec![RepoRef::new("acme", "app"), RepoRef::new("acme", "other")],
+            info: vec![repo_info("app"), repo_info("other")],
+            traffic: Some(TrafficData {
+                views: vec![TrafficPoint {
+                    day: "2026-12-22".into(),
+                    count: 8,
+                    uniques: 4,
+                }],
+                paths: vec![TrafficPath {
+                    path: "/app".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            fail: None,
+        };
+        for pinned in [None, Some("2026-12-19")] {
+            let store = FakeStore::default();
+            let opts = SyncOptions::from_config(&config(), pinned.map(str::to_owned)).unwrap();
+            let mut times = ["2026-12-21T23:59:59Z", "2026-12-22T00:00:01Z"].into_iter();
+            let summary = sync_instance_with_clock(&provider, &store, 1, "gh", &opts, || {
+                times
+                    .next()
+                    .unwrap()
+                    .parse::<chrono::DateTime<Utc>>()
+                    .unwrap()
+            })
+            .await;
+            assert_eq!(summary.repos_ok, 2);
+            let inner = store.inner.lock().unwrap();
+            assert_eq!(inner.daily[0].1.day, pinned.unwrap_or("2026-12-21"));
+            assert_eq!(inner.daily[1].1.day, pinned.unwrap_or("2026-12-22"));
+            assert_eq!(
+                inner.daily[1].1.traffic_views,
+                pinned.is_none().then_some(8)
+            );
+            assert_eq!(inner.paths[1].1, pinned.unwrap_or("2026-12-22"));
+        }
     }
 
     #[tokio::test]

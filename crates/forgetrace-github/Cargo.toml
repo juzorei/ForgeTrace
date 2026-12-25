@@ -17,4 +17,5 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+forgetrace-store.workspace = true
 wiremock.workspace = true
